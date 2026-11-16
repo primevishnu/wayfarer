@@ -1,0 +1,24 @@
+{
+  "name": "wayfarer",
+  "version": "1.0.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/primevishnu/wayfarer.git"
+  },
+  "homepage": "https://github.com/primevishnu/wayfarer#readme",
+  "bugs": {
+    "url": "https://github.com/primevishnu/wayfarer/issues"
+  },
+  "type": "module",
+  "description": "Location sharing for exactly two people, with a small private server",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server/index.mjs",
+    "test": "node --test tests/server.test.mjs",
+    "test:android": "node tests/android-smoke.mjs",
+    "deploy": "wrangler deploy"
+  }
+}

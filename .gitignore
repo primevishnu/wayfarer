@@ -1,0 +1,9 @@
+.env
+.dev.vars
+.signing/
+.wrangler/
+build/
+dist/
+data/
+node_modules/
+*.log
