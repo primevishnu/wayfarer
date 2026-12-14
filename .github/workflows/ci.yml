@@ -15,5 +15,5 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Run server tests
-        run: node --test tests/server.test.mjs
+      - name: Run server and worker tests
+        run: npm test

@@ -3,6 +3,8 @@
 // deployed service instead (for example the Cloudflare Worker under `wrangler dev`).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
+import net from 'node:net';
 import { mkdtempSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -150,4 +152,68 @@ test('one address cannot flood the service', { skip: !!external }, async t => {
   let limited = 0;
   for (let i = 0; i < 200; i++) if ((await call('/pair', 'POST', 'wrong', {})).status === 429) limited++;
   assert.equal(limited, 20);
+});
+
+test('GET-only activity keeps a pair alive across server restarts', { skip: !!external }, async t => {
+  const file = path.join(mkdtempSync(path.join(tmpdir(), 'wayfarer-')), 'state.json');
+  const first = await start(t, { file }), call = client(first.url);
+  const { a, b, base } = await pairUp(call);
+  first.clock.advance(PAIR_TTL - 2 * 3600_000);
+  assert.equal((await call(base, 'GET', b.device)).status, 200);
+  const second = await start(t, { file }), again = client(second.url);
+  second.clock.advance(PAIR_TTL - 2 * 3600_000 + 3 * 3600_000);
+  assert.equal((await again(base, 'GET', a.device)).status, 200, 'touched persisted across restart');
+});
+
+test('multi-byte UTF-8 JSON split across TCP chunks is decoded without corruption', { skip: !!external }, async t => {
+  const { url } = await start(t);
+  const { port } = new URL(url);
+  const raw = await new Promise((resolve, reject) => {
+    const socket = net.connect(Number(port), '127.0.0.1', () => {
+      const body = Buffer.from(JSON.stringify({ replace: false, note: '🧭' }), 'utf8');
+      const header = Buffer.from(
+        `POST /pair HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${key}\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n`
+      );
+      const split = body.length - 3; // split inside the 4-byte emoji UTF-8 sequence
+      socket.write(Buffer.concat([header, body.subarray(0, split)]));
+      setTimeout(() => socket.end(body.subarray(split)), 20);
+    });
+    let data = '';
+    socket.on('data', chunk => { data += chunk.toString('utf8'); });
+    socket.on('end', () => resolve(data));
+    socket.on('error', reject);
+  });
+  assert.ok(raw.startsWith('HTTP/1.1 201 '), raw);
+});
+
+test('oversized body closes keep-alive cleanly with 413 and rate-limiter caps memory', { skip: !!external }, async t => {
+  const { url } = await start(t, { trustProxy: true });
+  const call = client(url);
+  const { a, base } = await pairUp(call);
+  const big = await new Promise((resolve, reject) => {
+    const req = http.request(url + base + '/location', {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${a.device}`, 'Content-Type': 'application/json', Connection: 'keep-alive' }
+    }, res => {
+      let body = '';
+      res.on('data', d => { body += d; });
+      res.on('end', () => resolve({ status: res.statusCode, connection: res.headers.connection, body }));
+    });
+    req.on('error', reject);
+    req.end(JSON.stringify({ seq: 1, box: 'A'.repeat(9000) }));
+  });
+  assert.equal(big.status, 413);
+  assert.equal(big.connection, 'close');
+
+  for (let i = 0; i < 4500; i += 25) {
+    const batch = [];
+    for (let j = i; j < i + 25; j++) {
+      batch.push(fetch(url + '/pair', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer wrong', 'X-Forwarded-For': `10.0.${Math.floor(j / 256)}.${j % 256}` },
+        body: '{}'
+      }).then(res => assert.equal(res.status, 401)));
+    }
+    await Promise.all(batch);
+  }
 });

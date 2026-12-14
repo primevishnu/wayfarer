@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.graphics.drawable.Icon;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -35,12 +36,14 @@ import org.json.JSONObject;
 public final class SharingService extends Service implements LocationListener {
     static final String STOP = "app.wayfarer.two.STOP", SYNC = "app.wayfarer.two.SYNC", RECONFIGURE = "app.wayfarer.two.RECONFIGURE";
     private static final long INTERVAL = 60_000;
+    private static final long WAKE_MS = 45_000;
     static volatile boolean running;
     static volatile String status = "";
 
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicBoolean queued = new AtomicBoolean();
+    private final Object wakeGuard = new Object();
     private LocationManager locations;
     private PowerManager.WakeLock wake;
     private JSONObject pairing;
@@ -78,7 +81,7 @@ public final class SharingService extends Service implements LocationListener {
         String action = intent == null ? null : intent.getAction();
         if (STOP.equals(action)) { stopSharing(); return START_NOT_STICKY; }
         if (SYNC.equals(action) || RECONFIGURE.equals(action)) {
-            if (!started) { stopSelf(); return START_NOT_STICKY; }
+            if (!started || stopping) { if (!started) stopSelf(); return START_NOT_STICKY; }
             if (RECONFIGURE.equals(action)) listen();
             requestSync();
             return START_STICKY;
@@ -135,7 +138,7 @@ public final class SharingService extends Service implements LocationListener {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_SERVICE)
-            .addAction(new Notification.Action.Builder(icon, "Stop sharing", stop).build())
+            .addAction(new Notification.Action.Builder(Icon.createWithResource(this, icon), "Stop sharing", stop).build())
             .build();
     }
 
@@ -145,8 +148,8 @@ public final class SharingService extends Service implements LocationListener {
         boolean fine = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
         boolean precise = fine && Vault.precise(this);
         boolean registered = false;
-        try {
-            if (Build.VERSION.SDK_INT >= 31 && locations.hasProvider(LocationManager.FUSED_PROVIDER)) {
+        if (Build.VERSION.SDK_INT >= 31 && locations.hasProvider(LocationManager.FUSED_PROVIDER)) {
+            try {
                 android.location.LocationRequest request = new android.location.LocationRequest.Builder(INTERVAL)
                     .setQuality(precise ? android.location.LocationRequest.QUALITY_HIGH_ACCURACY : android.location.LocationRequest.QUALITY_BALANCED_POWER_ACCURACY)
                     .setMinUpdateIntervalMillis(INTERVAL / 2)
@@ -154,42 +157,68 @@ public final class SharingService extends Service implements LocationListener {
                     .build();
                 locations.requestLocationUpdates(LocationManager.FUSED_PROVIDER, request, getMainExecutor(), this);
                 registered = true;
-            } else {
+            } catch (RuntimeException ignored) {}
+        }
+        if (!registered) {
+            try {
                 if (precise && locations.getAllProviders().contains(LocationManager.GPS_PROVIDER)) { locations.requestLocationUpdates(LocationManager.GPS_PROVIDER, INTERVAL, 0, this, Looper.getMainLooper()); registered = true; }
                 if (locations.getAllProviders().contains(LocationManager.NETWORK_PROVIDER)) { locations.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, INTERVAL, 0, this, Looper.getMainLooper()); registered = true; }
-            }
-        } catch (RuntimeException denied) { registered = false; }
+            } catch (RuntimeException ignored) { registered = false; }
+        }
         if (!registered) status = "No location source available. Check this phone's Location setting.";
     }
 
     @Override public void onLocationChanged(Location fix) {
-        if (stopping || !Vault.enabled(this)) return;
+        if (fix == null || stopping || !Vault.enabled(this)) return;
         Location current = Sync.own;
-        // With two sources (older Android), keep a recent GPS fix over a rougher network one.
-        boolean better = current == null || Sync.ageMs(current) > 2 * INTERVAL || !current.hasAccuracy() || !fix.hasAccuracy() || fix.getAccuracy() <= current.getAccuracy() * 1.5f;
-        if (!better) return;
+        if (current != null) {
+            if (fix.getElapsedRealtimeNanos() < current.getElapsedRealtimeNanos()) return;
+            boolean sameProvider = fix.getProvider() != null && fix.getProvider().equals(current.getProvider());
+            boolean fused = Build.VERSION.SDK_INT >= 31 && LocationManager.FUSED_PROVIDER.equals(fix.getProvider());
+            // When mixing GPS and network providers (older Android), keep a recent accurate GPS fix over a much rougher network fix.
+            if (!fused && !sameProvider && Sync.ageMs(current) < INTERVAL && current.hasAccuracy() && fix.hasAccuracy() && fix.getAccuracy() > current.getAccuracy() * 2f) {
+                return;
+            }
+        }
         Sync.own = new Location(fix);
         requestSync();
     }
 
     @Override public void onProviderDisabled(String provider) { if (!isLocationOn()) status = "Location is switched off on this phone."; }
-    @Override public void onProviderEnabled(String provider) { status = "Waiting for a fresh fix"; }
+    @Override public void onProviderEnabled(String provider) { if (Sync.own == null) status = "Waiting for a fresh fix"; }
+    @SuppressWarnings("deprecation")
     @Override public void onStatusChanged(String provider, int state, Bundle extras) {}
 
     private boolean isLocationOn() { return Build.VERSION.SDK_INT < 28 || locations.isLocationEnabled(); }
 
-    private void requestSync() {
-        if (stopping || !queued.compareAndSet(false, true)) return;
-        try { wake.acquire(30_000); } catch (RuntimeException ignored) {}
-        try { worker.execute(this::sync); } catch (RuntimeException shutDown) { queued.set(false); release(); }
+    private void acquireWake() {
+        synchronized (wakeGuard) {
+            try { wake.acquire(WAKE_MS); } catch (RuntimeException ignored) {}
+        }
     }
 
-    private void release() { try { if (wake.isHeld()) wake.release(); } catch (RuntimeException ignored) {} }
+    private void releaseWake(boolean force) {
+        synchronized (wakeGuard) {
+            if (force || !queued.get()) {
+                try { if (wake.isHeld()) wake.release(); } catch (RuntimeException ignored) {}
+            }
+        }
+    }
+
+    private void requestSync() {
+        synchronized (wakeGuard) {
+            if (stopping || !queued.compareAndSet(false, true)) return;
+            try { wake.acquire(WAKE_MS); } catch (RuntimeException ignored) {}
+        }
+        try { worker.execute(this::sync); }
+        catch (RuntimeException shutDown) { queued.set(false); releaseWake(false); }
+    }
 
     private void sync() {
         queued.set(false);
         try {
             if (stopping || !Vault.enabled(this)) return;
+            acquireWake();
             Sync.exchange(this, pairing, true);
             if (!isLocationOn()) status = "Location is switched off on this phone.";
             else status = Sync.own == null ? "Waiting for a first fix" : "Sharing with your companion";
@@ -197,17 +226,19 @@ public final class SharingService extends Service implements LocationListener {
             main.post(this::stopSharing);
         } catch (Exception failed) {
             if (!stopping) status = Sync.problem != null ? "Sharing. " + Sync.problem : "Sharing, but the server could not be reached. Retrying.";
-        } finally { release(); }
+        } finally { releaseWake(false); }
     }
 
     private void stopSharing() {
         if (stopping) return;
         stopping = true;
+        boolean wasStarted = started;
+        started = false;
         final int ending = session;
         Vault.enabled(this, false);
         locations.removeUpdates(this);
         status = "";
-        if (started) stopForeground(STOP_FOREGROUND_REMOVE);
+        if (wasStarted) stopForeground(STOP_FOREGROUND_REMOVE);
         // Queued behind any upload already in flight; sequence numbers make the order stick.
         try {
             worker.execute(() -> {
@@ -222,11 +253,16 @@ public final class SharingService extends Service implements LocationListener {
     }
 
     @Override public void onDestroy() {
+        boolean wasStopping = stopping;
         running = false;
         stopping = true;
+        started = false;
+        if (!wasStopping) {
+            status = Vault.enabled(this) ? "Sharing was interrupted. Tap Resume sharing." : "";
+        }
         locations.removeUpdates(this);
         worker.shutdown();
-        release();
+        releaseWake(true);
         super.onDestroy();
     }
 

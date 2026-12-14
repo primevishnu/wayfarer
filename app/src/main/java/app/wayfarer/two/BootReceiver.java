@@ -11,7 +11,7 @@ import android.content.Intent;
  */
 public final class BootReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
-        String action = intent.getAction();
+        String action = intent == null ? null : intent.getAction();
         if (!Intent.ACTION_BOOT_COMPLETED.equals(action) && !Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) return;
         if (!Vault.enabled(context) || !Vault.alwaysOn(context) || Vault.gone(context) || !SharingService.hasBackgroundPermission(context)) return;
         try { SharingService.start(context); } catch (RuntimeException refused) { /* shown as "interrupted" when the app is next opened */ }

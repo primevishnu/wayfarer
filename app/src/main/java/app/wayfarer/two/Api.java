@@ -9,11 +9,13 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
+import java.util.Locale;
 import org.json.JSONObject;
 
 /** The few HTTPS requests the app makes to its own private server. */
 final class Api {
     static final class Failure extends IOException {
+        private static final long serialVersionUID = 1L;
         final int status;
         final boolean gone, exists;
         Failure(int status, JSONObject body) {
@@ -29,13 +31,15 @@ final class Api {
         String text = value.trim();
         if (!text.contains("://")) text = "https://" + text;
         URI uri = new URI(text);
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.US);
         boolean debug = (c.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
-        boolean local = debug && "http".equals(uri.getScheme()) && ("10.0.2.2".equals(uri.getHost()) || "127.0.0.1".equals(uri.getHost()));
+        boolean local = debug && "http".equals(scheme) && ("10.0.2.2".equals(uri.getHost()) || "127.0.0.1".equals(uri.getHost()));
         boolean plain = uri.getPath() == null || uri.getPath().isEmpty() || uri.getPath().equals("/");
-        if ((!"https".equals(uri.getScheme()) && !local) || uri.getHost() == null || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null || !plain) {
+        if ((!"https".equals(scheme) && !local) || uri.getHost() == null || uri.getRawAuthority() == null || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null || !plain) {
             throw new Exception("Enter the server address only, like https://wayfarer.example.workers.dev");
         }
-        return uri.getScheme() + "://" + uri.getRawAuthority();
+        String normalized = scheme + "://" + uri.getRawAuthority();
+        return new URL(normalized).toURI().toString();
     }
 
     static JSONObject request(String server, String path, String method, String token, JSONObject body) throws Exception {
@@ -45,13 +49,14 @@ final class Api {
         connection.setReadTimeout(8000);
         connection.setRequestMethod(method);
         connection.setRequestProperty("Authorization", "Bearer " + token);
-        connection.setRequestProperty("Content-Type", "application/json");
         try {
             if (body != null) {
+                connection.setRequestProperty("Content-Type", "application/json");
                 connection.setDoOutput(true);
                 try (OutputStream out = connection.getOutputStream()) { out.write(body.toString().getBytes("UTF-8")); }
             }
             int status = connection.getResponseCode();
+            if (status >= 300 && status < 400) throw new IOException("The server redirected the request (" + status + "). Use its final HTTPS address.");
             InputStream in = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             if (in != null) try (InputStream stream = in) {

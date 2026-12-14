@@ -1,16 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+    <style name="BaseAppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">serif</item>
         <item name="android:colorAccent">#846334</item>
-        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowBackground">#EDE1C4</item>
         <item name="android:colorBackground">#EDE1C4</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:statusBarColor">#EDE1C4</item>
         <item name="android:navigationBarColor">#EDE1C4</item>
-        <item name="android:windowLightNavigationBar">true</item>
         <item name="android:alertDialogTheme">@style/Dialog</item>
     </style>
+    <style name="AppTheme" parent="BaseAppTheme" />
     <style name="Dialog" parent="android:style/Theme.Material.Light.Dialog.Alert">
         <item name="android:fontFamily">serif</item>
         <item name="android:colorAccent">#846334</item>

@@ -87,14 +87,14 @@ if not keystore.exists():
     if os.name != 'nt':
         signing.chmod(0o700)
         password_file.chmod(0o600)
-    env['MIRRORCALL_BUILD_KEY_PASS'] = password_file.read_text(encoding='utf-8').strip()
-    run([java_tool('keytool'), '-genkeypair', '-keystore', keystore, '-storetype', 'PKCS12', '-alias', 'wayfarer', '-keyalg', 'RSA', '-keysize', '3072', '-validity', '10000', '-dname', 'CN=Wayfarer Personal, O=Private Application, C=IN', '-storepass:env', 'MIRRORCALL_BUILD_KEY_PASS', '-keypass:env', 'MIRRORCALL_BUILD_KEY_PASS'])
+    env['WAYFARER_BUILD_KEY_PASS'] = password_file.read_text(encoding='utf-8').strip()
+    run([java_tool('keytool'), '-genkeypair', '-keystore', keystore, '-storetype', 'PKCS12', '-alias', 'wayfarer', '-keyalg', 'RSA', '-keysize', '3072', '-validity', '10000', '-dname', 'CN=Wayfarer Personal, O=Private Application, C=IN', '-storepass:env', 'WAYFARER_BUILD_KEY_PASS', '-keypass:env', 'WAYFARER_BUILD_KEY_PASS'])
 else:
     if not password_file.exists():
         raise SystemExit('Existing signing key has no password file. Restore .signing/password from your private backup.')
 output = (build / 'Wayfarer-test.apk') if args.test else (dist / f'Wayfarer-{VERSION_NAME}.apk')
-env['MIRRORCALL_BUILD_KEY_PASS'] = password_file.read_text(encoding='utf-8').strip()
-run([sdk_tool('apksigner'), 'sign', '--ks', keystore, '--ks-key-alias', 'wayfarer', '--ks-pass', 'env:MIRRORCALL_BUILD_KEY_PASS', '--key-pass', 'env:MIRRORCALL_BUILD_KEY_PASS', '--v4-signing-enabled', 'false', '--out', output, build / 'aligned.apk'])
+env['WAYFARER_BUILD_KEY_PASS'] = password_file.read_text(encoding='utf-8').strip()
+run([sdk_tool('apksigner'), 'sign', '--ks', keystore, '--ks-key-alias', 'wayfarer', '--ks-pass', 'env:WAYFARER_BUILD_KEY_PASS', '--key-pass', 'env:WAYFARER_BUILD_KEY_PASS', '--v4-signing-enabled', 'false', '--out', output, build / 'aligned.apk'])
 run([sdk_tool('apksigner'), 'verify', '--verbose', output])
 output.with_suffix('.apk.sha256').write_text(f'{hashlib.sha256(output.read_bytes()).hexdigest()}  {output.name}\n', encoding='ascii')
 print(f'Installable signed APK: {output}')

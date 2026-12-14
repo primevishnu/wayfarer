@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.SecureRandom;
 import javax.crypto.Cipher;
@@ -18,10 +19,15 @@ import org.json.JSONObject;
 final class Vault {
     private static final int B64 = Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING;
     private static final String ALIAS = "wayfarer";
+    private static final SecureRandom RNG = new SecureRandom();
+    private static JSONObject cachedPair;
+    private static boolean pairLoaded;
+    private static String cachedKeyText;
+    private static SecretKey cachedPairKey;
 
     static String encode(byte[] bytes) { return Base64.encodeToString(bytes, B64); }
     static byte[] decode(String text) { return Base64.decode(text, B64); }
-    static String random() { byte[] bytes = new byte[32]; new SecureRandom().nextBytes(bytes); return encode(bytes); }
+    static String random() { byte[] bytes = new byte[32]; RNG.nextBytes(bytes); return encode(bytes); }
 
     private static SecretKey storageKey() throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
@@ -40,8 +46,10 @@ final class Vault {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key);
         cipher.updateAAD(context.getBytes("UTF-8"));
+        byte[] iv = cipher.getIV();
+        if (iv == null || iv.length != 12) throw new GeneralSecurityException("Unexpected IV length");
         byte[] encrypted = cipher.doFinal(plain), all = new byte[12 + encrypted.length];
-        System.arraycopy(cipher.getIV(), 0, all, 0, 12);
+        System.arraycopy(iv, 0, all, 0, 12);
         System.arraycopy(encrypted, 0, all, 12, encrypted.length);
         return all;
     }
@@ -57,25 +65,49 @@ final class Vault {
     // ---- Pairing: {server, id, device, slot, key}, or an empty object when not paired ----
 
     static synchronized JSONObject load(Context c) throws Exception {
-        String stored = c.getSharedPreferences("vault", 0).getString("pair", null);
-        return stored == null ? new JSONObject() : new JSONObject(new String(open(decode(stored), storageKey(), "settings"), "UTF-8"));
+        if (!pairLoaded) {
+            String stored = c.getSharedPreferences("vault", 0).getString("pair", null);
+            cachedPair = stored == null ? new JSONObject() : new JSONObject(new String(open(decode(stored), storageKey(), "settings"), "UTF-8"));
+            pairLoaded = true;
+        }
+        return new JSONObject(cachedPair.toString());
     }
 
     static synchronized void save(Context c, JSONObject pairing) throws Exception {
-        String sealed = encode(seal(pairing.toString().getBytes("UTF-8"), storageKey(), "settings"));
+        String raw = pairing.toString();
+        String sealed = encode(seal(raw.getBytes("UTF-8"), storageKey(), "settings"));
         if (!c.getSharedPreferences("vault", 0).edit().putString("pair", sealed).commit()) throw new Exception("Could not save the pairing.");
+        cachedPair = new JSONObject(raw);
+        pairLoaded = true;
+    }
+
+    /** Clears transient state tied to the previous pairing without touching the stored pairing itself. */
+    static synchronized void clearPairState(Context c) {
+        state(c).edit().remove("sharing").remove("gone").remove("peerSeq").apply();
     }
 
     /** Forgets the pairing and everything tied to it. */
     static synchronized void forget(Context c) {
-        c.getSharedPreferences("vault", 0).edit().clear().commit();
-        state(c).edit().remove("sharing").remove("gone").remove("peerSeq").commit();
+        c.getSharedPreferences("vault", 0).edit().clear().apply();
+        cachedPair = new JSONObject();
+        pairLoaded = true;
+        cachedKeyText = null;
+        cachedPairKey = null;
+        clearPairState(c);
     }
 
     // ---- Location encryption. The pair id and the sender's seat are bound into each message,
     //      so a message can't be passed off as coming from the other seat or another pair. ----
 
-    private static SecretKey pairKey(JSONObject pairing) throws Exception { return new SecretKeySpec(decode(pairing.getString("key")), "AES"); }
+    private static synchronized SecretKey pairKey(JSONObject pairing) throws Exception {
+        String keyText = pairing.getString("key");
+        if (cachedPairKey != null && keyText.equals(cachedKeyText)) return cachedPairKey;
+        byte[] raw = decode(keyText);
+        if (raw.length != 32) throw new GeneralSecurityException("Invalid pairing key");
+        cachedPairKey = new SecretKeySpec(raw, "AES");
+        cachedKeyText = keyText;
+        return cachedPairKey;
+    }
 
     static String encrypt(JSONObject pairing, JSONObject position) throws Exception {
         return encode(seal(position.toString().getBytes("UTF-8"), pairKey(pairing), pairing.getString("id") + ":" + pairing.getInt("slot")));
@@ -101,17 +133,17 @@ final class Vault {
 
     /** True while this person has chosen to share. Only an explicit Stop (or a lost pair) clears it. */
     static boolean enabled(Context c) { return state(c).getBoolean("sharing", false); }
-    static void enabled(Context c, boolean on) { state(c).edit().putBoolean("sharing", on).commit(); }
+    static void enabled(Context c, boolean on) { state(c).edit().putBoolean("sharing", on).apply(); }
 
     /** True once the server has said this pair no longer exists. */
     static boolean gone(Context c) { return state(c).getBoolean("gone", false); }
-    static void gone(Context c, boolean value) { state(c).edit().putBoolean("gone", value).commit(); }
+    static void gone(Context c, boolean value) { state(c).edit().putBoolean("gone", value).apply(); }
 
     /** Resume sharing by itself after the phone restarts. */
     static boolean alwaysOn(Context c) { return state(c).getBoolean("alwaysOn", false); }
-    static void alwaysOn(Context c, boolean on) { state(c).edit().putBoolean("alwaysOn", on).commit(); }
+    static void alwaysOn(Context c, boolean on) { state(c).edit().putBoolean("alwaysOn", on).apply(); }
 
     /** Use GPS for precise fixes (more battery) instead of the balanced mode. */
     static boolean precise(Context c) { return state(c).getBoolean("precise", true); }
-    static void precise(Context c, boolean on) { state(c).edit().putBoolean("precise", on).commit(); }
+    static void precise(Context c, boolean on) { state(c).edit().putBoolean("precise", on).apply(); }
 }

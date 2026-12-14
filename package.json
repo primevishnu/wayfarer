@@ -17,7 +17,7 @@
   },
   "scripts": {
     "start": "node server/index.mjs",
-    "test": "node --test tests/server.test.mjs",
+    "test": "node --test tests/server.test.mjs tests/worker.test.mjs",
     "test:android": "node tests/android-smoke.mjs",
     "deploy": "wrangler deploy"
   }

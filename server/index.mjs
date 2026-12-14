@@ -1,5 +1,6 @@
 // Wayfarer service for Node.js (see README: "Option B"). State is one small JSON file.
 import http from 'node:http';
+import { Buffer } from 'node:buffer';
 import { readFileSync, mkdirSync, writeFileSync, renameSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,12 +8,19 @@ import { createCore, parseBody, MAX_BODY } from './core.mjs';
 
 export function createService({ setupKey, file, now = Date.now, trustProxy = false } = {}) {
   let stored = null;
-  if (file) { try { stored = JSON.parse(readFileSync(file, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+  if (file) {
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    try { stored = JSON.parse(readFileSync(file, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
   const save = pair => {
     if (!file) return;
     if (!pair) { rmSync(file, { force: true }); return; }
-    mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file + '.tmp', JSON.stringify(pair), { mode: 0o600 });
+    try { writeFileSync(file + '.tmp', JSON.stringify(pair), { mode: 0o600 }); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(file + '.tmp', JSON.stringify(pair), { mode: 0o600 });
+    }
     renameSync(file + '.tmp', file); // atomic: a crash never leaves a half-written file
   };
   const core = createCore({ setupKey, pair: stored, save, now });
@@ -21,22 +29,29 @@ export function createService({ setupKey, file, now = Date.now, trustProxy = fal
     res.setHeader('X-Content-Type-Options', 'nosniff');
     const send = ({ status, body }) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
     try {
-      const url = new URL(req.url, 'http://local');
+      let url;
+      try { url = new URL(req.url, 'http://local'); }
+      catch { return send({ status: 400, body: { error: 'Invalid request URL' } }); }
       if (url.pathname === '/healthz' && req.method === 'GET') return send({ status: 200, body: { ok: true } });
-      let text = '', bytes = 0;
+      const chunks = [];
+      let bytes = 0;
       for await (const part of req) {
         bytes += part.length;
-        if (bytes > MAX_BODY) return send({ status: 413, body: { error: 'Request too large' } });
-        text += part;
+        if (bytes > MAX_BODY) {
+          res.setHeader('Connection', 'close');
+          return send({ status: 413, body: { error: 'Request too large' } });
+        }
+        chunks.push(part);
       }
-      const parsed = parseBody(text);
+      const parsed = parseBody(Buffer.concat(chunks, bytes).toString('utf8'));
       if (!parsed.data) return send(parsed);
       // Behind the bundled Caddy proxy every request arrives from Caddy's address, so the real
       // client is the last entry Caddy appended to X-Forwarded-For.
       const forwarded = trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',').pop().trim() : '';
+      const header = req.headers.authorization || '';
+      const auth = /^Bearer\s+(.*)$/i.exec(header)?.[1] ?? '';
       send(core.handle({
-        method: req.method, path: url.pathname, data: parsed.data,
-        auth: (req.headers.authorization || '').replace(/^Bearer /, ''),
+        method: req.method, path: url.pathname, data: parsed.data, auth,
         ip: forwarded || req.socket.remoteAddress || ''
       }));
     } catch { if (!res.headersSent) send({ status: 500, body: { error: 'Service unavailable' } }); else res.end(); }
