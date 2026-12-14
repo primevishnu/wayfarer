@@ -19,7 +19,7 @@ function makeDoEnv(setupKey = 'worker-test-setup-key-with-at-least-32-chars') {
   const store = new Map();
   let ready = Promise.resolve();
   let alarmAt = null;
-  let failNextPut = false;
+  let failNextPut = false, failNextAlarm = false;
 
   const ctx = {
     blockConcurrencyWhile(fn) {
@@ -27,6 +27,16 @@ function makeDoEnv(setupKey = 'worker-test-setup-key-with-at-least-32-chars') {
       return ready;
     },
     storage: {
+      async transaction(fn) {
+        const before = structuredClone(store), previousAlarm = alarmAt;
+        try { return await fn(this); }
+        catch (error) {
+          store.clear();
+          for (const [key, value] of before) store.set(key, value);
+          alarmAt = previousAlarm;
+          throw error;
+        }
+      },
       async get(key) {
         const value = store.get(key);
         return value === undefined ? undefined : structuredClone(value);
@@ -38,7 +48,10 @@ function makeDoEnv(setupKey = 'worker-test-setup-key-with-at-least-32-chars') {
       async delete(key) {
         store.delete(key);
       },
-      async setAlarm(ts) { alarmAt = ts; },
+      async setAlarm(ts) {
+        if (failNextAlarm) { failNextAlarm = false; throw new Error('Simulated alarm failure'); }
+        alarmAt = ts;
+      },
       async deleteAlarm() { alarmAt = null; }
     }
   };
@@ -63,6 +76,7 @@ function makeDoEnv(setupKey = 'worker-test-setup-key-with-at-least-32-chars') {
     ready: () => ready,
     alarmAt: () => alarmAt,
     store,
+    failNextAlarm: () => { failNextAlarm = true; },
     failNextPut: () => { failNextPut = true; }
   };
 }
@@ -145,4 +159,37 @@ test('worker rolls back in-memory state if Durable Object storage write fails', 
     body: JSON.stringify({})
   }), env);
   assert.equal(retry.status, 201);
+});
+
+
+test('failed expiry write is retried, then location and pair expire without requests', async t => {
+  const m = makeDoEnv();
+  let time = Date.now();
+  t.mock.method(Date, 'now', () => time);
+  const send = (path, method, auth, body = {}) => worker.fetch(new Request('https://example.org' + path, {
+    method, headers: { Authorization: 'Bearer ' + auth }, body: JSON.stringify(body)
+  }), m.env);
+  m.failNextAlarm();
+  assert.equal((await send('/pair', 'POST', m.env.SETUP_KEY)).status, 500);
+  assert.equal(m.store.has('pair'), false);
+  assert.equal(m.alarmAt(), null);
+  const pair = await (await send('/pair', 'POST', m.env.SETUP_KEY)).json();
+  const upload = await send('/pair/' + pair.id + '/location', 'PUT', pair.device, { seq: 1, box: 'a'.repeat(48) });
+  assert.equal(upload.status, 200);
+  time = m.alarmAt();
+  m.failNextPut();
+  await assert.rejects(m.pairDo.alarm(), /Simulated/);
+  assert.ok(m.store.get('pair').invite);
+  await m.pairDo.alarm();
+  assert.equal(m.store.get('pair').invite, '');
+  assert.ok(m.store.get('pair').devices[0].location);
+  assert.ok(m.alarmAt() > time);
+  time = m.alarmAt();
+  await m.pairDo.alarm();
+  assert.equal(m.store.get('pair').devices[0].location, null);
+  assert.ok(m.alarmAt() > time);
+  time = m.alarmAt();
+  await m.pairDo.alarm();
+  assert.equal(m.store.has('pair'), false);
+  assert.equal(m.alarmAt(), null);
 });

@@ -60,13 +60,13 @@ export class Pair extends DurableObject {
 
   async initFromStorage() {
     const pair = (await this.ctx.storage.get('pair')) ?? null;
-    this.pendingWrite = null;
+    this.pendingWrite = undefined;
     try {
       this.core = createCore({
         setupKey: this.env.SETUP_KEY,
         pair,
         save: value => {
-          this.pendingWrite = value ? this.ctx.storage.put('pair', value) : this.ctx.storage.delete('pair');
+          this.pendingWrite = value;
         }
       });
       this.problem = null;
@@ -79,20 +79,32 @@ export class Pair extends DurableObject {
     return next;
   }
 
-  async syncAlarm() {
-    const expiry = this.core?.nextExpiry();
-    if (expiry) await this.ctx.storage.setAlarm(expiry);
-    else await this.ctx.storage.deleteAlarm();
+  // A purge and the request that triggered it can both change the pair.
+  // Commit only the final state, together with its next cleanup deadline.
+  async mutate(operation, alarm = false) {
+    this.pendingWrite = undefined;
+    try {
+      const result = operation();
+      const pair = this.pendingWrite;
+      if (alarm || pair !== undefined) {
+        const expiry = this.core.nextExpiry();
+        await this.ctx.storage.transaction(async txn => {
+          if (pair === null) await txn.delete('pair');
+          else if (pair !== undefined) await txn.put('pair', pair);
+          if (expiry != null) await txn.setAlarm(expiry);
+          else await txn.deleteAlarm();
+        });
+      }
+      return result;
+    } catch (error) {
+      await this.initFromStorage();
+      throw error;
+    }
   }
 
   async alarm() {
     if (!this.core) return;
-    await this.enqueue(async () => {
-      this.pendingWrite = null;
-      this.core.purge();
-      if (this.pendingWrite) await this.pendingWrite;
-      await this.syncAlarm();
-    });
+    await this.enqueue(() => this.mutate(() => this.core.purge(), true));
   }
 
   async fetch(request) {
@@ -104,23 +116,10 @@ export class Pair extends DurableObject {
       if (!parsed.data) return json(parsed);
       const header = request.headers.get('Authorization') || '';
       const auth = /^Bearer\s+(.*)$/i.exec(header)?.[1] ?? '';
-      const result = await this.enqueue(async () => {
-        this.pendingWrite = null;
-        const outcome = this.core.handle({
-          method: request.method, path: new URL(request.url).pathname, data: parsed.data, auth,
-          ip: request.headers.get('CF-Connecting-IP') || ''
-        });
-        if (this.pendingWrite) {
-          try {
-            await this.pendingWrite;
-            await this.syncAlarm();
-          } catch (error) {
-            await this.initFromStorage();
-            throw error;
-          }
-        }
-        return outcome;
-      });
+      const result = await this.enqueue(() => this.mutate(() => this.core.handle({
+        method: request.method, path: new URL(request.url).pathname, data: parsed.data, auth,
+        ip: request.headers.get('CF-Connecting-IP') || ''
+      })));
       return json(result);
     } catch { return json({ status: 500, body: { error: 'Service unavailable' } }); }
   }

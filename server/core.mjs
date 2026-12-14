@@ -19,8 +19,8 @@ const token = () => randomBytes(32).toString('base64url');
 const digest = value => createHash('sha256').update(String(value)).digest();
 const hash = value => digest(value).toString('hex');
 const equalDigest = (raw, expected) => timingSafeEqual(digest(raw), expected);
-const equalHash = (raw, hex) => typeof hex === 'string' && /^[0-9a-f]{64}$/i.test(hex)
-  ? timingSafeEqual(digest(raw), Buffer.from(hex, 'hex'))
+const equalHash = (bytes, hex) => typeof hex === 'string' && /^[0-9a-f]{64}$/i.test(hex)
+  ? timingSafeEqual(bytes, Buffer.from(hex, 'hex'))
   : false;
 const reply = (status, body) => ({ status, body });
 const GONE = { error: 'This pair no longer exists. Pair again.', gone: true };
@@ -41,7 +41,6 @@ export function createCore({ setupKey, pair = null, save = () => {}, now = Date.
   }
   const setupKeyDigest = digest(setupKey);
   const limits = new Map();
-  let lastPrune = 0;
   let lastSavedTouch = pair ? pair.touched : 0;
 
   function persist() {
@@ -82,10 +81,10 @@ export function createCore({ setupKey, pair = null, save = () => {}, now = Date.
       bucket = { at: time, count: 0 };
       limits.set(key, bucket);
     }
-    if (limits.size > 2048 && (time - lastPrune > 5000 || limits.size >= MAX_LIMIT_BUCKETS)) {
-      lastPrune = time;
-      for (const [entryKey, entryValue] of limits) if (time - entryValue.at > 60_000) limits.delete(entryKey);
-      while (limits.size > MAX_LIMIT_BUCKETS) limits.delete(limits.keys().next().value);
+    // Buckets are inserted in window-start order. Stop at the first live bucket.
+    for (const [oldest, entry] of limits) {
+      if (limits.size <= MAX_LIMIT_BUCKETS && time - entry.at <= 60_000) break;
+      limits.delete(oldest);
     }
     return ++bucket.count > REQUESTS_PER_MINUTE;
   }
@@ -109,14 +108,15 @@ export function createCore({ setupKey, pair = null, save = () => {}, now = Date.
     if (!pair || match[1] !== pair.id) return reply(404, GONE);
     const action = match[2];
     if (action === 'join' && method === 'POST') {
-      if (pair.devices.length !== 1 || time > pair.inviteUntil || !pair.invite || !equalHash(auth, pair.invite)) return reply(403, { error: 'This invitation has expired, was already used, or is not valid. Ask for a fresh one.' });
+      if (pair.devices.length !== 1 || time > pair.inviteUntil || !pair.invite || !equalHash(digest(auth), pair.invite)) return reply(403, { error: 'This invitation has expired, was already used, or is not valid. Ask for a fresh one.' });
       const device = token();
       pair.devices.push({ token: hash(device), seq: 0, location: null });
       pair.invite = ''; pair.inviteUntil = 0; pair.touched = time;
       persist();
       return reply(200, { device, slot: 1 });
     }
-    const slot = pair.devices.findIndex(device => equalHash(auth, device.token));
+    const authDigest = digest(auth);
+    const slot = pair.devices.findIndex(device => equalHash(authDigest, device.token));
     if (slot < 0) return reply(401, { error: 'These pairing credentials are not valid.' });
     pair.touched = time;
     if (!action && method === 'DELETE') { pair = null; persist(); return reply(200, { ok: true }); }

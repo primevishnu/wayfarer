@@ -62,7 +62,7 @@ public final class MainActivity extends Activity {
     float density;
     Typeface serifNormal, serifBold, serifItalic;
     private JSONObject pairing = new JSONObject();
-    private boolean pairingLoaded, busy, settingUpAlwaysOn;
+    private boolean resumed, pairingLoaded, busy, settingUpAlwaysOn;
     private String cachedServerUrl = "", cachedServerHost = "";
     private double lastMeLat = Double.NaN, lastMeLon = Double.NaN, lastPeerLat = Double.NaN, lastPeerLon = Double.NaN;
     private float cachedDistance, cachedBearing = Float.NaN;
@@ -234,6 +234,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        resumed = true;
         if (pairingLoaded) loadPairing(false);
         render();
         handler.removeCallbacks(refresh);
@@ -241,12 +242,14 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        resumed = false;
         handler.removeCallbacks(redraw);
         handler.removeCallbacks(refresh);
         super.onPause();
     }
 
     @Override protected void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
         if (activeDialog != null) { activeDialog.dismiss(); activeDialog = null; }
         work.shutdown();
         lookups.shutdown();
@@ -265,7 +268,7 @@ public final class MainActivity extends Activity {
                 final boolean finalFailed = failed;
                 ui(() -> {
                     if (finalFailed && initial) message("The saved pairing could not be unlocked. Pair your phones again.");
-                    if (!finalFailed && finalLoaded != null) pairing = finalLoaded;
+                    if (!finalFailed && finalLoaded != null && (!finalLoaded.has("device") || Vault.current(finalLoaded))) pairing = finalLoaded;
                     pairingLoaded = true;
                     render();
                     if (initial) lookUp();
@@ -306,7 +309,7 @@ public final class MainActivity extends Activity {
 
     /** Fetches the companion's latest location. While sharing, the service does it (and uploads too). */
     void lookUp() {
-        if (!pairingLoaded || busy || !pairing.has("device") || Vault.gone(this) || isFinishing() || isDestroyed() || lookups.isShutdown()) return;
+        if (!resumed || !pairingLoaded || busy || !pairing.has("device") || Vault.gone(this) || isFinishing() || isDestroyed() || lookups.isShutdown()) return;
         if (SharingService.running && Vault.enabled(this)) {
             try { startService(new Intent(this, SharingService.class).setAction(SharingService.SYNC)); } catch (RuntimeException ignored) {}
             return;
@@ -355,10 +358,12 @@ public final class MainActivity extends Activity {
         return cachedServerHost;
     }
 
-    private void scheduleRedraw(boolean active, boolean chosen, boolean running, JSONObject peer) {
+    private void scheduleRedraw(boolean active, boolean chosen, boolean running, JSONObject peer, long peerAge) {
         handler.removeCallbacks(redraw);
-        if (pairingLoaded && active && (chosen || running || peer != null || !Sync.known)) {
-            long delay = chosen != running ? 250 : 2000;
+        if (resumed && pairingLoaded && active && (chosen || running || peer != null || !Sync.known)) {
+            boolean recent = (peer != null && peerAge < 60_000)
+                || (Sync.ownSentAt > 0 && android.os.SystemClock.elapsedRealtime() - Sync.ownSentAt < 60_000);
+            long delay = recent || running ? 2000 : 15_000;
             handler.postDelayed(redraw, delay);
         }
     }
@@ -462,7 +467,7 @@ public final class MainActivity extends Activity {
         else set(alwaysNote, "On: sharing starts again by itself after a restart, if it was on before.");
         set(precision, "Precision: " + (Vault.precise(this) ? "high (uses GPS)" : "battery saver"));
 
-        scheduleRedraw(active, chosen, running, peer);
+        scheduleRedraw(active, chosen, running, peer, peerAge);
     }
 
     // ---------------------------------------------------------------- Pairing
@@ -488,7 +493,7 @@ public final class MainActivity extends Activity {
     }
 
     private void createDialog() {
-        if (!pairingLoaded || busy) return;
+        if (!resumed || !pairingLoaded || busy) return;
         LinearLayout box = fields();
         EditText server = field(box, "SERVER ADDRESS", "https://wayfarer.example.workers.dev", false);
         EditText key = field(box, "SERVER SETUP KEY", "From your server setup", true);
@@ -509,9 +514,8 @@ public final class MainActivity extends Activity {
                 return;
             }
             JSONObject fresh = new JSONObject().put("server", host).put("id", answer.getString("id")).put("device", answer.getString("device")).put("slot", 0).put("key", Vault.random());
-            Sync.reset();
             Vault.save(this, fresh);
-            Vault.clearPairState(this);
+            Sync.reset();
             String token = answer.getString("invite");
             ui(() -> { pairing = fresh; showInvitation(token); });
         });
@@ -548,7 +552,7 @@ public final class MainActivity extends Activity {
     }
 
     private void joinDialog() {
-        if (!pairingLoaded || busy) return;
+        if (!resumed || !pairingLoaded || busy) return;
         LinearLayout box = fields();
         EditText input = field(box, "INVITATION", "WAY1…", false);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
@@ -577,15 +581,14 @@ public final class MainActivity extends Activity {
             .setPositiveButton("Join", (d, w) -> run(() -> {
                 JSONObject answer = Api.request(host, "/pair/" + id + "/join", "POST", ticket, new JSONObject());
                 JSONObject fresh = new JSONObject().put("server", host).put("id", id).put("device", answer.getString("device")).put("slot", 1).put("key", key);
-                Sync.reset();
                 Vault.save(this, fresh);
-                Vault.clearPairState(this);
+                Sync.reset();
                 ui(() -> { pairing = fresh; message("Paired. Each of you can now choose to begin sharing."); lookUp(); });
             })));
     }
 
     private void disconnect() {
-        if (!pairingLoaded || busy) return;
+        if (!resumed || !pairingLoaded || busy) return;
         showDialog(dialog("Disconnect both phones?", "This deletes the pair and both latest positions from the server. To share again, you would both pair anew.")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Disconnect", (d, w) -> {
@@ -594,18 +597,18 @@ public final class MainActivity extends Activity {
                 run(() -> {
                     try { Api.device(current, "", "DELETE", null); }
                     catch (Api.Failure failure) { if (failure.status != 404 && failure.status != 401) throw failure; }   // already gone is fine
-                    Sync.reset();
                     Vault.forget(this);
+                    Sync.reset();
                     ui(() -> { pairing = new JSONObject(); message("The pair is disconnected."); });
                 });
             }));
     }
 
     private void forgetPair() {
-        if (!pairingLoaded || busy) return;
+        if (!resumed || !pairingLoaded || busy) return;
         if (SharingService.running || Vault.enabled(this)) SharingService.stop(this);
-        Sync.reset();
         Vault.forget(this);
+        Sync.reset();
         pairing = new JSONObject();
         render();
     }
@@ -725,7 +728,16 @@ public final class MainActivity extends Activity {
         private float bearing = Float.NaN;
         private String caption = "";
 
-        CompassRose() { super(MainActivity.this); }
+        private final float[] sine = new float[72], cosine = new float[72];
+
+        CompassRose() {
+            super(MainActivity.this);
+            for (int i = 0; i < sine.length; i++) {
+                double radians = Math.toRadians(i * 5);
+                sine[i] = (float) Math.sin(radians);
+                cosine[i] = (float) Math.cos(radians);
+            }
+        }
 
         void show(float newBearing, String newCaption) {
             boolean same = (Float.isNaN(newBearing) ? Float.isNaN(bearing) : Math.abs(newBearing - bearing) < .5f) && newCaption.equals(caption);
@@ -736,8 +748,8 @@ public final class MainActivity extends Activity {
             invalidate();
         }
 
-        private float px(float cx, float radius, double degrees) { return cx + (float) Math.sin(Math.toRadians(degrees)) * radius; }
-        private float py(float cy, float radius, double degrees) { return cy - (float) Math.cos(Math.toRadians(degrees)) * radius; }
+        private float px(float cx, float radius, int degrees) { return cx + sine[(degrees + 360) % 360 / 5] * radius; }
+        private float py(float cy, float radius, int degrees) { return cy - cosine[(degrees + 360) % 360 / 5] * radius; }
 
         /** One point of the rose: a dark half and a light half, as on old charts. */
         private void point(Canvas canvas, float cx, float cy, float length, int angle, int dark) {
@@ -797,13 +809,16 @@ public final class MainActivity extends Activity {
 
             if (!Float.isNaN(bearing)) {
                 float reach = radius * .78f;
+                double radians = Math.toRadians(bearing);
+                float tipX = cx + reach * (float) Math.sin(radians);
+                float tipY = cy - reach * (float) Math.cos(radians);
                 paint.setColor(GREEN);
                 paint.setStrokeWidth(dp(2.6f));
-                canvas.drawLine(cx, cy, px(cx, reach, bearing), py(cy, reach, bearing), paint);
+                canvas.drawLine(cx, cy, tipX, tipY, paint);
                 paint.setColor(CARD);
-                canvas.drawCircle(px(cx, reach, bearing), py(cy, reach, bearing), dp(9), paint);
+                canvas.drawCircle(tipX, tipY, dp(9), paint);
                 paint.setColor(GREEN);
-                canvas.drawCircle(px(cx, reach, bearing), py(cy, reach, bearing), dp(6.5f), paint);
+                canvas.drawCircle(tipX, tipY, dp(6.5f), paint);
             }
             paint.setColor(BRASS);
             canvas.drawCircle(cx, cy, dp(5), paint);

@@ -60,7 +60,7 @@ final class Sync {
     static void exchange(Context c, JSONObject pairing, boolean upload) throws Exception {
         final long opGen = generation.get();
         synchronized (IO_LOCK) {
-            if (opGen != generation.get()) return;
+            if (opGen != generation.get() || !Vault.current(pairing)) return;
             try {
                 Location fix = own;
                 if (upload && fix != null && Vault.enabled(c) && fix.getElapsedRealtimeNanos() != uploadedFix && ageMs(fix) < PEER_TTL) {
@@ -69,14 +69,14 @@ final class Sync {
                         .put("accuracy", fix.hasAccuracy() ? fix.getAccuracy() : -1).put("ageMs", ageMs(fix)).put("seq", seq);
                     Api.device(pairing, "/location", "PUT", new JSONObject().put("seq", seq).put("box", Vault.encrypt(pairing, point)));
                     synchronized (STATE_LOCK) {
-                        if (opGen != generation.get()) return;
+                        if (opGen != generation.get() || !Vault.current(pairing)) return;
                         uploadedFix = fix.getElapsedRealtimeNanos();
                         ownSentAt = SystemClock.elapsedRealtime();
                     }
                 }
-                if (opGen != generation.get()) return;
+                if (opGen != generation.get() || !Vault.current(pairing)) return;
                 JSONObject answer = Api.device(pairing, "", "GET", null);
-                if (opGen != generation.get()) return;
+                if (opGen != generation.get() || !Vault.current(pairing)) return;
                 JSONObject envelope = answer.optJSONObject("peer"), decoded = null;
                 long age = 0;
                 if (envelope != null) {
@@ -91,23 +91,22 @@ final class Sync {
                         decoded = null;
                         age = 0;
                     } else if (seq > Vault.peerSeq(c) && opGen == generation.get()) {
-                        Vault.peerSeq(c, seq);
+                        Vault.peerSeq(c, pairing, seq);
                     }
                 }
                 synchronized (STATE_LOCK) {
-                    if (opGen != generation.get()) return;
+                    if (opGen != generation.get() || !Vault.current(pairing)) return;
                     paired = answer.optBoolean("paired");
                     snapshot = decoded == null ? null : new PeerSnapshot(decoded, age, SystemClock.elapsedRealtime());
                     known = true;
                     problem = null;
                 }
             } catch (Api.Failure failure) {
-                if (opGen != generation.get()) return;
+                if (opGen != generation.get() || !Vault.current(pairing)) return;
                 if (failure.status == 401 || (failure.status == 404 && failure.gone)) {
                     synchronized (STATE_LOCK) {
-                        if (opGen != generation.get()) return;
-                        Vault.enabled(c, false);
-                        Vault.gone(c, true);
+                        if (opGen != generation.get() || !Vault.current(pairing)) return;
+                        if (!Vault.markGone(c, pairing)) return;
                         snapshot = null; own = null; ownSentAt = 0; uploadedFix = -1; paired = false; problem = null;
                     }
                     throw new Gone();

@@ -20,7 +20,7 @@ final class Vault {
     private static final int B64 = Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING;
     private static final String ALIAS = "wayfarer";
     private static final SecureRandom RNG = new SecureRandom();
-    private static JSONObject cachedPair;
+    private static volatile JSONObject cachedPair;
     private static boolean pairLoaded;
     private static String cachedKeyText;
     private static SecretKey cachedPairKey;
@@ -66,7 +66,8 @@ final class Vault {
 
     static synchronized JSONObject load(Context c) throws Exception {
         if (!pairLoaded) {
-            String stored = c.getSharedPreferences("vault", 0).getString("pair", null);
+            String stored = state(c).getBoolean("pairMigrated", false) ? state(c).getString("pair", null)
+                : c.getSharedPreferences("vault", 0).getString("pair", null);
             cachedPair = stored == null ? new JSONObject() : new JSONObject(new String(open(decode(stored), storageKey(), "settings"), "UTF-8"));
             pairLoaded = true;
         }
@@ -76,24 +77,29 @@ final class Vault {
     static synchronized void save(Context c, JSONObject pairing) throws Exception {
         String raw = pairing.toString();
         String sealed = encode(seal(raw.getBytes("UTF-8"), storageKey(), "settings"));
-        if (!c.getSharedPreferences("vault", 0).edit().putString("pair", sealed).commit()) throw new Exception("Could not save the pairing.");
+        if (!replacement(c).putString("pair", sealed).commit()) throw new Exception("Could not save the pairing.");
         cachedPair = new JSONObject(raw);
         pairLoaded = true;
+        c.getSharedPreferences("vault", 0).edit().remove("pair").apply();
     }
 
-    /** Clears transient state tied to the previous pairing without touching the stored pairing itself. */
-    static synchronized void clearPairState(Context c) {
-        state(c).edit().remove("sharing").remove("gone").remove("peerSeq").apply();
+    // One preferences transaction replaces the encrypted pairing and its dependent flags.
+    private static SharedPreferences.Editor replacement(Context c) {
+        return state(c).edit().putBoolean("pairMigrated", true).remove("sharing").remove("gone").remove("peerSeq");
     }
 
-    /** Forgets the pairing and everything tied to it. */
+    static boolean current(JSONObject pairing) {
+        JSONObject saved = cachedPair;
+        return saved != null && saved.has("device") && saved.optString("device").equals(pairing.optString("device"));
+    }
+
     static synchronized void forget(Context c) {
-        c.getSharedPreferences("vault", 0).edit().clear().apply();
+        replacement(c).remove("pair").apply();
         cachedPair = new JSONObject();
         pairLoaded = true;
         cachedKeyText = null;
         cachedPairKey = null;
-        clearPairState(c);
+        c.getSharedPreferences("vault", 0).edit().remove("pair").apply();
     }
 
     // ---- Location encryption. The pair id and the sender's seat are bound into each message,
@@ -129,7 +135,13 @@ final class Vault {
     }
 
     static long peerSeq(Context c) { return state(c).getLong("peerSeq", 0); }
-    static void peerSeq(Context c, long value) { state(c).edit().putLong("peerSeq", value).apply(); }
+    static synchronized void peerSeq(Context c, JSONObject pairing, long value) { if (current(pairing)) state(c).edit().putLong("peerSeq", value).apply(); }
+
+    static synchronized boolean markGone(Context c, JSONObject pairing) {
+        if (!current(pairing)) return false;
+        state(c).edit().putBoolean("sharing", false).putBoolean("gone", true).apply();
+        return true;
+    }
 
     /** True while this person has chosen to share. Only an explicit Stop (or a lost pair) clears it. */
     static boolean enabled(Context c) { return state(c).getBoolean("sharing", false); }

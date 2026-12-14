@@ -130,12 +130,17 @@ try {
   shot('02-companion-seen.png');
   pass('shows the companion\'s decrypted position while not sharing itself');
 
+  // Seed GPS before enabling sharing so the first upload can't race the emulator's default fix.
+  const fix = () => adb('emu', 'geo', 'fix', '77.5946', '12.9716');
+  fix();
   await tap('Begin sharing');
   await tap('I agree, begin');
   await look(t => t.includes('Stop sharing'), 'sharing started');
-  const fix = () => adb('emu', 'geo', 'fix', '77.5946', '12.9716');
-  const uploaded = await until(async () => { fix(); return appPosition(); }, 'app uploaded its position', 120);
-  if (Math.abs(uploaded.lat - 12.9716) > 1e-4 || Math.abs(uploaded.lon - 77.5946) > 1e-4) throw new Error('Wrong position uploaded: ' + JSON.stringify(uploaded));
+  const uploaded = await until(async () => {
+    fix();
+    const point = await appPosition();
+    return point && Math.abs(point.lat - 12.9716) <= 1e-4 && Math.abs(point.lon - 77.5946) <= 1e-4 ? point : null;
+  }, 'app uploaded the injected GPS fix', 120);
   if (JSON.stringify(await call(base, 'GET', mine.device)).includes('12.97')) throw new Error('The server could read the position');
   pass(`uploads its GPS fix encrypted; the companion decrypts ${uploaded.lat}, ${uploaded.lon} (accuracy ${uploaded.accuracy} m)`);
   await look(t => /1\.[4-6] km to the north-east/.test(t), 'distance and direction shown');
